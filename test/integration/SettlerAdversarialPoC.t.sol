@@ -36,6 +36,35 @@ contract Shim {
     function chainId() external returns (uint256) { return block.chainid; }
 }
 
+// An ERC-777-style token whose `transfer` hook re-enters `Settler.execute` during the final sweep.
+// Demonstrates Vector 2 (reentrancy). It catches the reentrant revert so the outer flow can complete,
+// letting us assert BOTH that the reentry was blocked and that a trapped balance is sweepable (Vector 1).
+contract ReentrantHookToken is MockERC20 {
+    Settler public settler;
+    bool public reentryAttempted;
+    bool public reentryReverted;
+
+    constructor() MockERC20("EVIL", "EVIL", 18) {}
+
+    function arm(Settler settler_) external {
+        settler = settler_;
+    }
+
+    function transfer(address to, uint256 amount) public override returns (bool) {
+        if (address(settler) != address(0) && !reentryAttempted) {
+            reentryAttempted = true;
+            // Re-enter with an empty bundle. The `takerSubmitted` modifier's `setPayer` sees the
+            // outer payer already set in transient storage and reverts `ReentrantPayer` BEFORE any
+            // body runs. We catch it so the outer sweep can finish.
+            Settler.AllowedSlippage memory empty;
+            bytes[] memory none = new bytes[](0);
+            (bool ok,) = address(settler).call(abi.encodeCall(Settler.execute, (empty, none, bytes32(0))));
+            reentryReverted = !ok;
+        }
+        return super.transfer(to, amount);
+    }
+}
+
 contract SettlerAdversarialPoC is Utils, Permit2Signature, MainnetDefaultFork {
     ISignatureTransfer permit2 = ISignatureTransfer(0x000000000022D473030F116dDEE9F6B43aC78BA3);
 
@@ -175,5 +204,40 @@ contract SettlerAdversarialPoC is Utils, Permit2Signature, MainnetDefaultFork {
         // The drain succeeds ONLY under this user error. This is why 0x's threat model forbids
         // direct Settler approvals; it is not an unprivileged-attacker Critical against a correct user.
         assertEq(dai.balanceOf(bob), bobBefore + 500 ether, "drain requires a pre-existing direct Settler approval");
+    }
+
+    // ========================================================================================
+    // CATEGORY 2 (reentrancy) + CATEGORY 1 (unintended asset accumulation), combined.
+    // Plant a trapped balance of an ERC-777-style token in the Settler (as an improper dust/refund
+    // would leave), then let an unprivileged attacker sweep it via an EMPTY-action execute whose
+    // signed buyToken is that token. During the sweep the token's transfer hook re-enters execute.
+    //   - Vector 2: the re-entry is blocked by the `_PAYER_SLOT` guard (ReentrantPayer).
+    //   - Vector 1: the trapped balance is fully swept to the arbitrary caller -- i.e. WHY invariant
+    //     #1 ("zero persistent balance") is load-bearing. This is the *mechanism* behind the
+    //     invariant, not a bug: I verified no production route leaves such a balance (swap actions
+    //     consume the full bps / send to recipient; bridges send selfbalance(); Renegade's refund
+    //     goes to options.refundRecipient == the user; the final sweep already grabs buyToken surplus).
+    // ========================================================================================
+    function test_reentrancyBlocked_and_trappedBalanceIsSweepable() public {
+        ReentrantHookToken evil = new ReentrantHookToken();
+        evil.arm(settler);
+        evil.mint(address(settler), 7 ether); // simulate a leftover residual
+
+        Settler.AllowedSlippage memory slippage;
+        slippage.recipient = bob; // arbitrary unprivileged caller
+        slippage.buyToken = IERC20(address(evil));
+        slippage.minAmountOut = 1;
+
+        bytes[] memory none = new bytes[](0); // no actions: pure sweep of the trapped balance
+
+        uint256 bobBefore = evil.balanceOf(bob);
+        vm.prank(bob);
+        settler.execute(slippage, none, bytes32(0));
+
+        // Vector 1: any residual is stealable by anyone -> the design must (and does) leave none.
+        assertEq(evil.balanceOf(bob), bobBefore + 7 ether, "trapped balance swept to attacker");
+        // Vector 2: the re-entry attempt during the transfer hook was blocked.
+        assertTrue(evil.reentryAttempted(), "transfer hook fired");
+        assertTrue(evil.reentryReverted(), "reentrant execute reverted at ReentrantPayer guard");
     }
 }
