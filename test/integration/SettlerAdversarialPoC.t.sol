@@ -65,6 +65,55 @@ contract ReentrantHookToken is MockERC20 {
     }
 }
 
+// A deflationary (fee-on-transfer) token: burns TAX_BPS of every transfer/transferFrom.
+// `transferFrom(from, to, amount)` debits `from` by the FULL `amount` and delivers `amount - fee`.
+// Underflow-reverts if a caller tries to move more than the holder actually has.
+contract FeeOnTransferToken is MockERC20 {
+    uint256 internal constant TAX_BPS = 1000; // 10%
+
+    constructor() MockERC20("FOT", "FOT", 18) {}
+
+    function transfer(address to, uint256 amount) public override returns (bool) {
+        uint256 fee = (amount * TAX_BPS) / 10_000;
+        balanceOf[msg.sender] -= amount; // reverts on over-draw
+        totalSupply -= fee;
+        unchecked {
+            balanceOf[to] += amount - fee;
+        }
+        emit Transfer(msg.sender, to, amount - fee);
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) public override returns (bool) {
+        uint256 allowed = allowance[from][msg.sender];
+        if (allowed != type(uint256).max) allowance[from][msg.sender] = allowed - amount;
+        uint256 fee = (amount * TAX_BPS) / 10_000;
+        balanceOf[from] -= amount; // reverts on over-draw
+        totalSupply -= fee;
+        unchecked {
+            balanceOf[to] += amount - fee;
+        }
+        emit Transfer(from, to, amount - fee);
+        return true;
+    }
+}
+
+// A fee-on-transfer-AWARE pool: mints its output token 1:1 against what it ACTUALLY receives.
+contract MockSwapPool {
+    MockERC20 public immutable OUT;
+
+    constructor(MockERC20 out) {
+        OUT = out;
+    }
+
+    function swap(address tokenIn, uint256 amountIn, address recipient) external {
+        uint256 pre = MockERC20(tokenIn).balanceOf(address(this));
+        MockERC20(tokenIn).transferFrom(msg.sender, address(this), amountIn);
+        uint256 received = MockERC20(tokenIn).balanceOf(address(this)) - pre;
+        OUT.mint(recipient, received);
+    }
+}
+
 contract SettlerAdversarialPoC is Utils, Permit2Signature, MainnetDefaultFork {
     ISignatureTransfer permit2 = ISignatureTransfer(0x000000000022D473030F116dDEE9F6B43aC78BA3);
 
@@ -239,5 +288,54 @@ contract SettlerAdversarialPoC is Utils, Permit2Signature, MainnetDefaultFork {
         // Vector 2: the re-entry attempt during the transfer hook was blocked.
         assertTrue(evil.reentryAttempted(), "transfer hook fired");
         assertTrue(evil.reentryReverted(), "reentrant execute reverted at ReentrantPayer guard");
+    }
+
+    // ========================================================================================
+    // FEE-ON-TRANSFER: 0x accounts on LIVE balanceOf, never on a requested parameter.
+    // (a) A 1000-token input arrives 10%-taxed => Settler holds 900. A BASIC swap sells
+    //     balanceOf*bps/BASIS == 900 (the ACTUAL balance). If 0x had trusted a "1000" parameter,
+    //     the pool's transferFrom would underflow the Settler's 900 balance and revert; the swap
+    //     completing proves 0x used the live balance (no over-draw, no accounting revert).
+    // (b) After the swap the Settler holds zero FOT and zero OUT -- no dust stranded.
+    // ========================================================================================
+    function test_feeOnTransfer_balanceBased_noOverdraw_noStranding() public {
+        FeeOnTransferToken fot = new FeeOnTransferToken();
+        MockERC20 out = new MockERC20("OUT", "OUT", 18);
+        MockSwapPool pool = new MockSwapPool(out);
+
+        // A 1000-token input arrives taxed: the Settler actually receives 900.
+        fot.mint(alice, 1000 ether);
+        vm.prank(alice);
+        fot.transfer(address(settler), 1000 ether);
+        assertEq(fot.balanceOf(address(settler)), 900 ether, "10% input tax => Settler holds 900, not 1000");
+
+        // offset 36 patches `amountIn` (2nd arg) of swap(address,uint256,address) with balanceOf*bps/BASIS.
+        bytes[] memory actions = ActionDataBuilder.build(
+            abi.encodeCall(
+                ISettlerActions.BASIC,
+                (
+                    address(fot),
+                    10_000,
+                    address(pool),
+                    36,
+                    abi.encodeCall(MockSwapPool.swap, (address(fot), uint256(0), address(settler)))
+                )
+            )
+        );
+
+        Settler.AllowedSlippage memory slippage;
+        slippage.recipient = alice;
+        slippage.buyToken = IERC20(address(out));
+        slippage.minAmountOut = 1;
+
+        uint256 aliceOutBefore = out.balanceOf(alice);
+        vm.prank(alice);
+        settler.execute(slippage, actions, bytes32(0)); // (a) does NOT revert => live-balance accounting
+
+        // (a) pool received 900 * (1 - 10%) = 810 and minted 810 OUT, delivered to Alice by the sweep.
+        assertEq(out.balanceOf(alice) - aliceOutBefore, 810 ether, "output tracks ACTUAL received, not requested");
+        // (b) no residual stranded in the Settler.
+        assertEq(fot.balanceOf(address(settler)), 0, "no FOT dust stranded");
+        assertEq(out.balanceOf(address(settler)), 0, "no OUT dust stranded (swept)");
     }
 }
